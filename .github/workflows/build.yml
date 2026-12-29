@@ -1,5 +1,5 @@
-# PocketNet v0.1: ps3gba de Khoxle (MPL-2.0) sin cambios de codigo,
-# solo con nombre e identificador propios para no pisar el ps3gba instalado.
+# PocketNet v0.2: ps3gba de Khoxle (MPL-2.0) + online 1 vs 1 de GBA (pocketnet.patch),
+# con nombre e identificador propios para no pisar el ps3gba instalado.
 # Fuente: https://github.com/Khoxle21/ps3gba
 name: PocketNet
 
@@ -14,6 +14,10 @@ jobs:
   pkg:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mio
+
       - name: Bajar ps3gba (version fija)
         run: |
           set -e
@@ -21,6 +25,9 @@ jobs:
           cd src
           git checkout "$BASE"
           git submodule update --init third_party/mgba
+
+      - name: Aplicar el online
+        run: git -C src apply ../mio/pocketnet.patch
 
       - name: Poner nombre PocketNet
         run: |
