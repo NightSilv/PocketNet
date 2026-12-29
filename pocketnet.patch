@@ -1,0 +1,1483 @@
+diff --git a/include/emu.h b/include/emu.h
+index 6971c42..74c5434 100644
+--- a/include/emu.h
++++ b/include/emu.h
+@@ -2,6 +2,7 @@
+ #define EMU_H
+ 
+ #include <stdbool.h>
++#include <stddef.h>
+ 
+ #include "player.h"
+ 
+@@ -26,6 +27,17 @@ bool emu_link_available(const struct player* p);
+ bool emu_wireless_available(const struct player* p);
+ void emu_link_set(struct player* p, bool on);
+ void emu_wireless_set(struct player* p, bool on);
++// PocketNet online (netplay.c): two GBAs on one cable, both run by the netplay thread.
++// read_save: the save's bytes as open_save() would load them (never NULL for a new save).
++unsigned char* emu_net_read_save(const char* file, const char* save, size_t* size);
++bool emu_net_load(int local, int game, const char* file, const char* save,
++                  const void* other_save, size_t other_size, long long epoch_ms);
++// One frame of both: keys for this frame and the next, by player. False: the cable deadlocked.
++bool emu_net_frame(const unsigned keys[2], const unsigned next[2]);
++unsigned emu_net_hash(void);
++void emu_net_unload(void);
++unsigned emu_gba_keys(unsigned held);
++
+ // Player currently using this save, or -1.
+ int emu_save_owner(const char* game_file, const char* save);
+ // Someone is in a game (loading, playing or paused): no ROM patching then.
+diff --git a/include/netplay.h b/include/netplay.h
+new file mode 100644
+index 0000000..5dd60c0
+--- /dev/null
++++ b/include/netplay.h
+@@ -0,0 +1,21 @@
++#ifndef NETPLAY_H
++#define NETPLAY_H
++
++#include "player.h"
++
++enum { NET_OFF, NET_MENU, NET_CODE, NET_WAIT, NET_PLAY, NET_END };
++
++struct netplay_view {
++	int screen, sel, cursor, local, ask_quit;
++	volatile int desync;
++	const char* code;
++	char line1[64], line2[64];
++};
++
++// Main thread only.
++void netplay_open(int game, const char* file, const char* save);
++void netplay_frame(unsigned pressed, unsigned gba_keys);
++const struct netplay_view* netplay_view(void);
++void netplay_shutdown(void);
++
++#endif
+diff --git a/include/ui.h b/include/ui.h
+index 96d8098..e0c5ea3 100644
+--- a/include/ui.h
++++ b/include/ui.h
+@@ -3,6 +3,7 @@
+ 
+ #include <stdbool.h>
+ 
++#include "netplay.h"
+ #include "player.h"
+ 
+ extern const u32 player_colors[MAX_PLAYERS];
+@@ -12,6 +13,9 @@ void ui_draw_background(int frame);
+ // Draws one player's slot: join screen, menus or their game.
+ void ui_draw_slot(const struct player* p, float x, float y, float w, float h, int frame, bool show_perf, bool multi);
+ 
++// PocketNet: the online screens (full screen).
++void ui_draw_net(const struct netplay_view* v);
++
+ // What fills the screen: the players' slots, or the main menu (one screen for everyone) and its
+ // pages. The menu's entries open the screen of the same number, then QUIT goes back to the XMB.
+ enum screen { SCREEN_PLAY, SCREEN_ABOUT, SCREEN_HELP, SCREEN_MENU };
+diff --git a/source/emu.c b/source/emu.c
+index 39b4456..66bf8d9 100644
+--- a/source/emu.c
++++ b/source/emu.c
+@@ -66,6 +66,13 @@ static void link_unplug(struct player* p);
+ static void rfu_plug(struct player* p, struct mCore* core);
+ static void rfu_unplug(struct player* p);
+ 
++// PocketNet: an online session is running (players[0] and [1], on the netplay thread).
++static volatile bool net_on, net_running;
++static int net_local;
++static const void* net_other_save;
++static size_t net_other_size;
++static long long net_epoch;
++
+ // ROMs are shared between players running the same game; keyed by file name so the cache
+ // survives the library being rescanned (or a game file being removed) mid-session.
+ static struct {
+@@ -679,7 +686,17 @@ static struct mCore* load_game(struct player* p) {
+ 
+ 	struct mCore* core = create_core(p);
+ 	bool gba = core->platform(core) == mPLATFORM_GBA;
+-	core->loadSave(core, open_save(p));
++	if (net_on && p->index != net_local) {
++		// The friend's save lives in memory only: it is never written to this console.
++		p->save_vf = NULL;
++		core->loadSave(core, VFileMemChunk(net_other_save, net_other_size));
++	} else {
++		core->loadSave(core, open_save(p));
++	}
++	if (net_on) { // both consoles must read the same clock
++		core->rtc.override = RTC_FAKE_EPOCH;
++		core->rtc.value = net_epoch;
++	}
+ #ifdef DEV_TOOLS
+ 	FILE* dev_file = fopen(DATA_DIR "/soundcheck", "r");
+ 	p->soundcheck = dev_file;
+@@ -795,6 +812,8 @@ enum load_status emu_load_status(struct player* p) {
+ 	return status;
+ }
+ 
++static void free_game(struct player* p, bool write);
++
+ void emu_stop(struct player* p) {
+ 	if (!p->started) {
+ 		return;
+@@ -806,6 +825,11 @@ void emu_stop(struct player* p) {
+ 	u64 exit_code;
+ 	sysThreadJoin(p->thread, &exit_code); // a game still loading finishes loading first
+ 	p->started = false;
++	free_game(p, true);
++}
++
++// The core's thread is gone: writes the save (write) and frees the core.
++static void free_game(struct player* p, bool write) {
+ 	if (!p->core) {
+ 		return; // the ROM could not be read: nothing to save or free
+ 	}
+@@ -813,7 +837,7 @@ void emu_stop(struct player* p) {
+ 	// Flush whatever the game wrote since the last settled save.
+ 	void* sram;
+ 	size_t size = p->core->savedataClone(p->core, &sram);
+-	if (size) {
++	if (size && write) {
+ 		write_file_atomic(p->save_path, sram, size);
+ 		free(sram);
+ 	}
+@@ -973,7 +997,19 @@ static u32 gba_keys(const struct player* p) {
+ 	return keys;
+ }
+ 
++unsigned emu_gba_keys(unsigned held) {
++	struct player p = { .state = PS_PLAYING, .held = held };
++	return gba_keys(&p);
++}
++
+ void emu_frame_begin(void) {
++	if (net_on) {
++		audio_music(false);
++		if (!net_running) {
++			audio_update(NULL); // still loading
++		}
++		return;
++	}
+ 	lock();
+ 	// Player 1 is heard when playing, else the first one playing.
+ 	struct player* heard = NULL;
+@@ -1022,6 +1058,18 @@ void emu_frame_end(void) {
+ 	// display frames: a stuck emulator slows its own screen down instead of freezing the whole
+ 	// app. The others aren't waited for: when the PPU is short they fall behind on their own
+ 	// (lower thread priority, frames released but late) while the heard game stays at 60 fps.
++	if (net_on) {
++		struct player* p = &players[net_local];
++		lock();
++		bool ready = p->core != NULL;
++		p->frame_shown = p->frame_ready;
++		unlock();
++		if (ready) {
++			p->screen_cur ^= 1;
++			gfx_tex_upload(&p->screen[p->screen_cur], p->frames[p->frame_shown], GBA_SCREEN_W * sizeof(mColor));
++		}
++		return;
++	}
+ 	emu_where = "waiting for emulators";
+ 	s64 deadline = sysGetSystemTime() + 33000;
+ 	lock();
+@@ -1111,3 +1159,135 @@ int emu_save_owner(const char* game_file, const char* save) {
+ 	}
+ 	return -1;
+ }
++
++// ---------------------------------------------------------------------------------------------
++// PocketNet online. One thread runs both GBAs in a fixed order, so both consoles do exactly the
++// same: the cable's sleep and wake only set flags here.
++
++unsigned char* emu_net_read_save(const char* file, const char* save, size_t* size) {
++	char path[512], tmp[600];
++	library_save_path(file, save, path, sizeof(path));
++	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
++	*size = 0;
++	void* data = read_file(path, size);
++	if (!data) {
++		data = read_file(tmp, size);
++	}
++	if (!data) {
++		*size = 0;
++		return calloc(1, 1); // a new save
++	}
++	rtc_utc_to_local(data, *size);
++	return data;
++}
++
++bool emu_net_load(int local, int game, const char* file, const char* save,
++                  const void* other_save, size_t other_size, long long epoch_ms) {
++	net_local = local;
++	net_other_save = other_save;
++	net_other_size = other_size;
++	net_epoch = epoch_ms;
++	net_on = true;
++	for (int i = 0; i < 2; ++i) {
++		struct player* p = &players[i];
++		p->game = game;
++		snprintf(p->game_file, sizeof(p->game_file), "%s", file);
++		snprintf(p->save_name, sizeof(p->save_name), "%s", i == local ? save : "ONLINE");
++		p->quit = false;
++		p->link_wanted = p->rfu_wanted = false;
++		struct mCore* core = load_game(p);
++		if (!core) {
++			return false;
++		}
++		lock();
++		p->core = core;
++		unlock();
++		if (core->platform(core) != mPLATFORM_GBA) {
++			return false;
++		}
++	}
++	for (int i = 0; i < 2; ++i) { // the host's GBA first: it is the cable's parent
++		players[i].link_wanted = true;
++		link_plug(&players[i], players[i].core);
++	}
++	net_running = true;
++	return true;
++}
++
++bool emu_net_frame(const unsigned keys[2], const unsigned next[2]) {
++	// Every core passes through this frame; a sleeping partner lets the other run one ahead.
++	static u32 target;
++	u32 count[2];
++	for (int i = 0; i < 2; ++i) {
++		count[i] = players[i].core->frameCounter(players[i].core);
++	}
++	if (count[0] == 0 && count[1] == 0) {
++		target = 0;
++	}
++	++target;
++	long guard = 0;
++	while (count[0] < target || count[1] < target) {
++		bool can0 = !players[0].asleep && count[0] <= target;
++		bool can1 = !players[1].asleep && count[1] <= target;
++		if ((!can0 && !can1) || ++guard > 2000000) {
++			return false;
++		}
++		int i = can0 && (count[0] <= count[1] || !can1) ? 0 : 1;
++		struct player* p = &players[i];
++		p->core->setKeys(p->core, count[i] < target ? keys[i] : next[i]);
++		// Both make sound samples on both consoles: skipping them would differ between the two.
++		skip_samples(p->core, false);
++		if (p->jit) {
++			jit_run_loop(p->jit);
++		} else {
++			p->core->runLoop(p->core);
++		}
++		u32 now = p->core->frameCounter(p->core);
++		if (now == count[i]) {
++			continue;
++		}
++		count[i] = now;
++		spu_render_frame_end(p);
++		if (i == net_local) {
++			audio_update(p->core);
++		} else {
++			mAudioBufferClear(p->core->getAudioBuffer(p->core));
++		}
++		lock();
++		p->frame_ready = p->frame_cur;
++		p->frame_cur = 0;
++		while (p->frame_cur == p->frame_ready || p->frame_cur == p->frame_shown) {
++			++p->frame_cur;
++		}
++		unlock();
++		p->core->setVideoBuffer(p->core, p->frames[p->frame_cur], GBA_SCREEN_W);
++		spu_render_output(p, p->frames[p->frame_cur]);
++	}
++	return true;
++}
++
++// Both GBAs' work RAM, to notice that the two consoles drifted apart.
++unsigned emu_net_hash(void) {
++	u32 h = 2166136261u;
++	for (int i = 0; i < 2; ++i) {
++		const u32* ram = (const u32*) ((struct GBA*) players[i].core->board)->memory.iwram;
++		for (size_t n = 0; n < GBA_SIZE_IWRAM / 4; ++n) {
++			h = (h ^ ram[n]) * 16777619u;
++		}
++	}
++	return h ? h : 1;
++}
++
++void emu_net_unload(void) {
++	for (int i = 0; i < 2; ++i) {
++		if (players[i].core) {
++			link_unplug(&players[i]);
++		}
++	}
++	for (int i = 0; i < 2; ++i) {
++		players[i].link_wanted = false;
++		free_game(&players[i], i == net_local);
++	}
++	net_running = false;
++	net_on = false;
++}
+diff --git a/source/main.c b/source/main.c
+index 0bf91f4..e50ab98 100644
+--- a/source/main.c
++++ b/source/main.c
+@@ -23,6 +23,7 @@
+ #include "intro.h"
+ #include "jit/jit.h"
+ #include "library.h"
++#include "netplay.h"
+ #include "rompatch.h"
+ #include "ui.h"
+ #include "web.h"
+@@ -785,6 +786,26 @@ static void update_player(struct player* p) {
+ 			p->state = PS_SAVE_MENU;
+ 			break;
+ 		}
++		// PocketNet: SELECT plays this save online (player 1 alone, GBA only).
++		if (in & BTN_SELECT) {
++			bool alone = p->index == 0;
++			for (int i = 1; i < MAX_PLAYERS; ++i) {
++				alone &= players[i].state == PS_EMPTY;
++			}
++			if (!alone || lib_games[p->game].system != SYS_GBA || rompatch_busy() ||
++			    (p->save_sel < p->num_saves && save_taken(p, p->saves[p->save_sel].name))) {
++				p->flash_frames = 16;
++				break;
++			}
++			if (p->save_sel == p->num_saves) {
++				free_save_name(p, "SAVE", 1, p->save_name, sizeof(p->save_name));
++			} else {
++				snprintf(p->save_name, sizeof(p->save_name), "%s", p->saves[p->save_sel].name);
++			}
++			netplay_open(p->game, p->game_file, p->save_name);
++			p->state = PS_GAMES;
++			break;
++		}
+ 		if ((in & BTN_CROSS) && rompatch_busy()) {
+ 			refuse(p, "WAIT: A GAME IS BEING PATCHED");
+ 		} else if (in & BTN_CROSS) {
+@@ -1174,6 +1195,10 @@ int main(void) {
+ 			menu_in |= players[i].pressed;
+ 			nobody &= players[i].state == PS_EMPTY;
+ 		}
++		bool online = netplay_view()->screen != NET_OFF;
++		if (online) {
++			netplay_frame(players[0].pressed, emu_gba_keys(players[0].held));
++		}
+ 		if (!intro && screen != SCREEN_PLAY) {
+ 			update_menu(menu_in);
+ 		}
+@@ -1182,7 +1207,7 @@ int main(void) {
+ 				if (players[i].pressed & (BTN_START | BTN_CROSS)) intro_leave();
+ 				continue;
+ 			}
+-			if (screen != SCREEN_PLAY) {
++			if (screen != SCREEN_PLAY || online) {
+ 				continue;
+ 			}
+ 			if (nobody && (players[i].pressed & BTN_CIRCLE)) {
+@@ -1210,6 +1235,8 @@ int main(void) {
+ 			PHASE(PH_BACKGROUND);
+ 			if (screen != SCREEN_PLAY) {
+ 				ui_draw_menu(screen, menu_sel, &about_scroll, anim);
++			} else if (netplay_view()->screen != NET_OFF) {
++				ui_draw_net(netplay_view());
+ 			} else {
+ 				int n = visible_slots();
+ 				int cols = n == 1 ? 1 : 2, rows = n == 4 ? 2 : 1;
+@@ -1260,6 +1287,7 @@ int main(void) {
+ 		++frame;
+ 	}
+ 
++	netplay_shutdown();
+ 	for (int i = 0; i < MAX_PLAYERS; ++i) {
+ 		emu_stop(&players[i]);
+ 	}
+diff --git a/source/netplay.c b/source/netplay.c
+new file mode 100644
+index 0000000..a3bad50
+--- /dev/null
++++ b/source/netplay.c
+@@ -0,0 +1,1014 @@
++// PocketNet: online 1 vs 1 de GBA por cable link. Cada PS3 emula las dos GBA y por la red
++// viajan solo los botones (lockstep con retraso). La parte de conexion (TCP + UPnP + codigo
++// de sala) es la de SilverSky v0.3.11, copiada tal cual.
++#include <errno.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <arpa/inet.h>
++#include <net/net.h>
++#include <net/netdb.h>
++#include <net/netctl.h>
++#include <net/poll.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <sys/socket.h>
++#include <sys/systime.h>
++#include <sys/thread.h>
++#include <sysmodule/sysmodule.h>
++
++#include "emu.h"
++#include "library.h"
++#include "netplay.h"
++
++#define NESNET_PS3 1
++#ifndef TCP_NODELAY
++#define TCP_NODELAY 1
++#endif
++int closesocket(int s);
++
++#define MSG_SIZE 20
++#define NET_PORT 7791     // distinto del de tus otras apps
++#define PN_PROTO 0x7001
++#define SAVE_MAX (256 * 1024)
++#define RING 64
++
++static struct { int port, delay; } g_cfg = { NET_PORT, 0 };
++static volatile int g_quit;
++#define g_running (!g_quit)
++static int g_net = -1;
++static uint8_t g_rx[512];
++static int g_rxlen;
++
++static uint32_t now_ms(void) {
++	u64 s, n;
++	sysGetCurrentTime(&s, &n);
++	return (uint32_t) (s * 1000ULL + n / 1000000ULL);
++}
++static void sleep_ms(int ms) { usleep((useconds_t) ms * 1000); }
++static void pump(void) {} // el hilo principal atiende al sistema
++static void logf_(const char* fmt, ...) {
++	char buf[256];
++	va_list a;
++	va_start(a, fmt);
++	vsnprintf(buf, sizeof(buf), fmt, a);
++	va_end(a);
++	log_printf("net: %s\n", buf);
++}
++
++enum { M_HELLO = 1, M_PING, M_PONG, M_CFG, M_START, M_INPUT, M_QUIT, M_REJECT, M_RESET, M_STATE, M_GAME, M_PADS };   /* M_RESET (frame = cuadro en que ambos reinician); v0.3.9: M_GAME (cambio de juego), M_PADS ("2 EN MANDO 1": frame = cuadro F en que los dos lo aplican, v1 = 0/1) */
++/* v0.2.7: M_STATE = el host manda un estado guardado: frame = cuadro en que los dos lo cargan, v1 = bytes, v2 = CRC32 de los datos;
++ * justo despues de este mensaje de 20 bytes vienen v1 bytes sin marco (ver net_send_raw / net_recv_raw).
++ * M_PING durante una partida es solo un "sigo aqui" (el otro lado lo ignora): se manda cada 2 s con el menu de R2 abierto. */
++
++typedef struct {
++    uint8_t  type, a;
++    uint16_t input;
++    uint32_t frame, v1, v2, v3;     /* v3: en M_INPUT, los 2 mandos de la consola (16 bits cada uno) */
++} Msg;
++
++static void put32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
++static uint32_t get32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
++
++static int net_send(const Msg *m)
++{
++    uint8_t b[MSG_SIZE];
++    int off = 0;
++    memset(b, 0, sizeof b);
++    b[0] = m->type; b[1] = m->a; b[2] = m->input >> 8; b[3] = m->input & 0xFF;
++    put32(b + 4, m->frame); put32(b + 8, m->v1); put32(b + 12, m->v2); put32(b + 16, m->v3);
++#ifdef NESNET_HOST
++    { const char *j = getenv("NESNET_JITTER_MS"); if (j && atoi(j) > 0) sleep_ms(rand() % (atoi(j) + 1)); }
++#endif
++    while (off < MSG_SIZE) {
++        int n = (int)send(g_net, (const char *)b + off, MSG_SIZE - off, 0);
++        if (n <= 0) return 0;
++        off += n;
++    }
++    return 1;
++}
++
++/* Espera a que 'fd' tenga evento; 1 = listo, 0 = agotado, -1 = error */
++static int fd_wait(int fd, short ev, int timeout_ms)
++{
++    uint32_t t0 = now_ms();
++    for (;;) {
++        struct pollfd p;
++        int r;
++        p.fd = fd; p.events = ev; p.revents = 0;
++        r = poll(&p, 1, 0);
++        if (r < 0) return -1;
++        if (r > 0) return 1;
++        if ((int)(now_ms() - t0) >= timeout_ms) return 0;
++        pump();
++        if (!g_running) return -1;
++        sleep_ms(2);
++    }
++}
++
++/* 1 = mensaje, 0 = tiempo agotado, -1 = error / conexion cerrada */
++static int net_recv(Msg *m, int timeout_ms)
++{
++    uint32_t t0 = now_ms();
++    for (;;) {
++        if (g_rxlen >= MSG_SIZE) {
++            const uint8_t *b = g_rx;
++            m->type = b[0]; m->a = b[1]; m->input = (uint16_t)((b[2] << 8) | b[3]);
++            m->frame = get32(b + 4); m->v1 = get32(b + 8); m->v2 = get32(b + 12); m->v3 = get32(b + 16);
++            memmove(g_rx, g_rx + MSG_SIZE, g_rxlen - MSG_SIZE);
++            g_rxlen -= MSG_SIZE;
++            return 1;
++        }
++        {
++            int left = timeout_ms - (int)(now_ms() - t0);
++            int r = fd_wait(g_net, POLLIN, left > 0 ? left : 0);
++            int n;
++            if (r < 0) return -1;
++            if (r == 0) return 0;
++            n = (int)recv(g_net, (char *)g_rx + g_rxlen, (int)sizeof g_rx - g_rxlen, 0);
++            if (n <= 0) return -1;
++            g_rxlen += n;
++        }
++    }
++}
++
++/* v0.2.7: bloques grandes sin marco (estados guardados), justo despues de un mensaje M_STATE. net_recv_raw primero vacia lo que
++ * net_recv ya dejo leido en g_rx (el mensaje y los primeros bytes pueden llegar juntos). Cada espera se renueva con cada trozo
++ * recibido o enviado: se rinde solo si pasan 20 s sin avanzar nada. */
++static int net_send_raw(const uint8_t *src, size_t len)
++{
++    size_t off = 0;
++    uint32_t t0 = now_ms();
++    while (off < len) {
++        int r = fd_wait(g_net, POLLOUT, 100), n;
++        size_t chunk = len - off > 16384 ? 16384 : len - off;
++        if (r < 0) return 0;
++        if (r == 0) { if ((int)(now_ms() - t0) > 20000) return 0; continue; }
++        n = (int)send(g_net, (const char *)src + off, chunk, 0);
++        if (n <= 0) return 0;
++        off += (size_t)n;
++        t0 = now_ms();
++    }
++    return 1;
++}
++
++static int net_recv_raw(uint8_t *dst, size_t len)
++{
++    size_t got = 0;
++    uint32_t t0 = now_ms();
++    if (g_rxlen > 0) {
++        size_t k = (size_t)g_rxlen < len ? (size_t)g_rxlen : len;
++        memcpy(dst, g_rx, k);
++        memmove(g_rx, g_rx + k, (size_t)g_rxlen - k);
++        g_rxlen -= (int)k;
++        got = k;
++    }
++    while (got < len) {
++        int r = fd_wait(g_net, POLLIN, 200), n;
++        size_t want = len - got > 65536 ? 65536 : len - got;
++        if (r < 0) return 0;
++        if (r == 0) { if ((int)(now_ms() - t0) > 20000) return 0; continue; }
++        n = (int)recv(g_net, (char *)dst + got, (int)want, 0);
++        if (n <= 0) return 0;
++        got += (size_t)n;
++        t0 = now_ms();
++    }
++    return 1;
++}
++
++static void sock_nonblock(int fd, int on)
++{
++#ifdef NESNET_PS3
++    int v = on;
++    setsockopt(fd, SOL_SOCKET, SO_NBIO, &v, sizeof v);
++#else
++    int fl = fcntl(fd, F_GETFL, 0);
++    fcntl(fd, F_SETFL, on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
++#endif
++}
++
++static void sock_nodelay(int fd)
++{
++    int one = 1;
++    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);   /* si falla, no pasa nada */
++}
++
++/* v1.6: diagnostico de connect. kind: 0 ok, 1 sin respuesta (timeout), 2 rechazado o error de red, 3 sin socket */
++static int      g_conn_kind;
++static int      g_conn_err;
++static uint32_t g_conn_ms;
++
++static int tcp_connect(uint32_t ip, int port, int timeout_ms)
++{
++    struct sockaddr_in a;
++    uint32_t t0 = now_ms();
++    int fd = socket(AF_INET, SOCK_STREAM, 0);
++    g_conn_kind = 0; g_conn_err = 0; g_conn_ms = 0;
++    if (fd < 0) { g_conn_kind = 3; g_conn_err = errno; goto fail; }
++    sock_nonblock(fd, 1);
++    memset(&a, 0, sizeof a);
++    a.sin_family = AF_INET;
++    a.sin_port = htons((uint16_t)port);
++    a.sin_addr.s_addr = htonl(ip);
++    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) {
++        int err = 0, r;
++        socklen_t l = sizeof err;
++        r = fd_wait(fd, POLLOUT, timeout_ms);
++        if (r <= 0) { g_conn_kind = (r == 0) ? 1 : 2; closesocket(fd); goto fail; }
++        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l) == 0 && err != 0) {
++            g_conn_kind = 2; g_conn_err = err; closesocket(fd); goto fail;
++        }
++    }
++    sock_nonblock(fd, 0);
++    sock_nodelay(fd);
++    g_conn_ms = now_ms() - t0;
++    return fd;
++fail:
++    g_conn_ms = now_ms() - t0;
++    logf_("connect %u.%u.%u.%u:%d FALLO: %s (error=%d) tras %u ms",
++          (unsigned)(ip >> 24), (unsigned)((ip >> 16) & 255), (unsigned)((ip >> 8) & 255), (unsigned)(ip & 255), port,
++          g_conn_kind == 1 ? "SIN RESPUESTA (timeout)" : g_conn_kind == 3 ? "NO SE PUDO CREAR EL SOCKET" : "RECHAZADO O ERROR DE RED",
++          g_conn_err, (unsigned)g_conn_ms);
++    return -1;
++}
++
++static int tcp_listen(int port)
++{
++    struct sockaddr_in a;
++    int one = 1, rb, rl;
++    int fd = socket(AF_INET, SOCK_STREAM, 0);
++    if (fd < 0) { logf_("escucha: socket() fallo (errno=%d)", errno); return -1; }
++    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
++    memset(&a, 0, sizeof a);
++    a.sin_family = AF_INET;
++    a.sin_port = htons((uint16_t)port);
++    a.sin_addr.s_addr = htonl(INADDR_ANY);
++    rb = bind(fd, (struct sockaddr *)&a, sizeof a);
++    rl = rb < 0 ? -1 : listen(fd, 1);
++    logf_("escucha: puerto TCP %d  bind=%d listen=%d", port, rb, rl);
++    if (rb < 0 || rl < 0) { closesocket(fd); return -1; }
++    return fd;
++}
++
++static int parse_ip(const char *s, uint32_t *out)
++{
++    unsigned a, b, c, d;
++    char tail;
++    if (sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) < 4) return 0;
++    if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
++    *out = (a << 24) | (b << 16) | (c << 8) | d;
++    return 1;
++}
++
++/* IP publica: GET http://api.ipify.org (devuelve solo la IP en texto) */
++static int get_public_ip(uint32_t *ip)
++{
++    static const char req[] =
++        "GET / HTTP/1.0\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n";
++    struct hostent *he;
++    uint8_t *b;
++    char buf[512];
++    int fd, n, len = 0;
++    char *body;
++    uint32_t sip;
++
++    he = gethostbyname("api.ipify.org");
++    if (!he || !he->h_addr_list || !he->h_addr_list[0]) return 0;
++    b = (uint8_t *)he->h_addr_list[0];
++    sip = ((uint32_t)b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
++    fd = tcp_connect(sip, 80, 6000);
++    if (fd < 0) return 0;
++    if (send(fd, req, (int)sizeof req - 1, 0) <= 0) { closesocket(fd); return 0; }
++    while (len < (int)sizeof buf - 1 && fd_wait(fd, POLLIN, 6000) > 0) {
++        n = (int)recv(fd, buf + len, (int)sizeof buf - 1 - len, 0);
++        if (n <= 0) break;
++        len += n;
++    }
++    closesocket(fd);
++    buf[len] = 0;
++    body = strstr(buf, "\r\n\r\n");
++    if (!body) return 0;
++    body += 4;
++    while (*body == ' ' || *body == '\r' || *body == '\n') body++;
++    return parse_ip(body, ip);
++}
++
++/* ------------------------------------------------------------------ */
++/* UPnP (v1.6): el host abre su puerto TCP en el router y lee la IP del */
++/* router. Los pasos (SSDP -> descripcion del router -> llamadas SOAP)  */
++/* siguen el netplay de Melee-PS3 (ps3/net/upnp.c, GPLv2 o posterior),  */
++/* que ya conecto entre estas dos casas; aqui es una version propia     */
++/* sobre los sockets de NesNet.                                         */
++/* ------------------------------------------------------------------ */
++typedef struct {
++    int      router;      /* un router contesto por UPnP */
++    int      opened;      /* el puerto lleva a esta consola */
++    int      http;        /* estado HTTP del AddPortMapping (0 = no hubo) */
++    int      error;       /* codigo de error UPnP (0 = ninguno) */
++    uint32_t public_ip;   /* IP WAN que dice el router (0 = no la dio) */
++    uint32_t local_ip;    /* IP de esta consola en la LAN (0 = no se pudo leer) */
++} Upnp;
++
++#define UPNP_BUF 12288
++static char     g_ubuf[UPNP_BUF];
++static uint32_t g_ctl_ip;
++static int      g_ctl_port;
++static char     g_ctl_path[160], g_ctl_svc[96];
++static int      g_upnp_added, g_upnp_port;
++
++#define IP4(ip) (unsigned)((ip) >> 24), (unsigned)(((ip) >> 16) & 255), (unsigned)(((ip) >> 8) & 255), (unsigned)((ip) & 255)
++
++static int ip_privada(uint32_t ip)
++{
++    return (ip >> 24) == 10 || (ip >> 20) == 0xAC1 || (ip >> 16) == 0xC0A8 || (ip >> 22) == ((100u << 2) | 1) ||
++           (ip >> 24) == 127 || (ip >> 16) == 0xA9FE || ip == 0;
++}
++
++static void sa_fill(struct sockaddr_in *s, uint32_t ip, int port)
++{
++    memset(s, 0, sizeof *s);
++#ifdef NESNET_PS3
++    s->sin_len = sizeof *s;               /* PSL1GHT es BSD: con sin_len=0, sendto falla con ENOENT */
++#endif
++    s->sin_family = AF_INET;
++    s->sin_port = htons((uint16_t)port);
++    s->sin_addr.s_addr = htonl(ip);
++}
++
++/* IP de esta consola en su red local */
++static uint32_t local_ip_get(void)
++{
++#ifdef NESNET_PS3
++    static int loaded;
++    union net_ctl_info info;
++    if (!loaded) { loaded = 1; sysModuleLoad(SYSMODULE_NETCTL); netCtlInit(); }
++    if (netCtlGetInfo(NET_CTL_INFO_IP_ADDRESS, &info) < 0) return 0;
++    if (inet_addr(info.ip_address) == INADDR_NONE) return 0;
++    return ntohl(inet_addr(info.ip_address));
++#else
++    const char *e = getenv("NESNET_LOCAL_IP");
++    uint32_t ip;
++    return (e && parse_ip(e, &ip)) ? ip : 0x7F000001u;
++#endif
++}
++
++/* Un datagrama UDP y la primera respuesta (en resp). Devuelve los bytes o -1. Sigue atendiendo al sistema (pump). */
++static int upnp_udp_ask(uint32_t ip, int port, const char *req, int len, char *resp, int cap, int ms)
++{
++    struct sockaddr_in s;
++    struct timeval tv;
++    uint32_t t0;
++    int fd, n = -1;
++    fd = socket(AF_INET, SOCK_DGRAM, 0);
++    if (fd < 0) return -1;
++    tv.tv_sec = 0; tv.tv_usec = 100000;
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
++    sa_fill(&s, ip, port);
++    if (sendto(fd, req, (size_t)len, 0, (struct sockaddr *)&s, sizeof s) == len) {
++        t0 = now_ms();
++        for (;;) {
++            socklen_t sl = sizeof s;
++            int r = (int)recvfrom(fd, resp, (size_t)cap, 0, (struct sockaddr *)&s, &sl);
++            if (r > 0) { n = r; break; }
++            if ((int)(now_ms() - t0) >= ms) break;
++            pump();
++            if (!g_running) break;
++            sleep_ms(2);
++        }
++    }
++    closesocket(fd);
++    return n;
++}
++
++/* Pide por HTTP/TCP y deja la respuesta (terminada en 0) en g_ubuf. Devuelve los bytes o -1. */
++static int upnp_http(uint32_t ip, int port, const char *req, int ms)
++{
++    int fd, len = 0, n;
++    fd = tcp_connect(ip, port, ms);
++    if (fd < 0) return -1;
++    if (send(fd, req, (int)strlen(req), 0) <= 0) { closesocket(fd); return -1; }
++    while (len < UPNP_BUF - 1 && fd_wait(fd, POLLIN, ms) > 0) {
++        n = (int)recv(fd, g_ubuf + len, UPNP_BUF - 1 - len, 0);
++        if (n <= 0) break;
++        len += n;
++    }
++    closesocket(fd);
++    g_ubuf[len] = 0;
++    return len > 0 ? len : -1;
++}
++
++/* Texto entre <name> y </name> a partir de p; devuelve donde acaba o NULL */
++static const char *x_tag(const char *p, const char *name, char *out, size_t cap)
++{
++    char open[64], close_[64];
++    const char *s, *e;
++    size_t n;
++    snprintf(open, sizeof open, "<%s>", name);
++    snprintf(close_, sizeof close_, "</%s>", name);
++    s = strstr(p, open);
++    if (!s) return NULL;
++    e = strstr(s, close_);
++    if (!e) return NULL;
++    s += strlen(open);
++    n = (size_t)(e - s) < cap - 1 ? (size_t)(e - s) : cap - 1;
++    memcpy(out, s, n);
++    out[n] = 0;
++    return e;
++}
++
++/* "http://a.b.c.d[:puerto]/ruta" */
++static int x_url(const char *url, uint32_t *ip, int *port, char *path, size_t cap)
++{
++    unsigned a, b, c, d, pt = 80;
++    const char *slash;
++    if (strncmp(url, "http://", 7) != 0 || sscanf(url + 7, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return 0;
++    if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
++    slash = strchr(url + 7, '/');
++    sscanf(url + 7, "%*[0-9.]:%u", &pt);
++    *ip = (a << 24) | (b << 16) | (c << 8) | d;
++    *port = (int)pt;
++    snprintf(path, cap, "%s", slash ? slash : "/");
++    return 1;
++}
++
++static int ci_prefix(const char *s, const char *pre)
++{
++    for (; *pre; s++, pre++) {
++        char x = *s, y = *pre;
++        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
++        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
++        if (x != y) return 0;
++    }
++    return 1;
++}
++
++/* Busca el router (SSDP), lee su descripcion y guarda la URL de control. 1 = encontrado */
++static int upnp_discover(void)
++{
++    static const char search[] =
++        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n"
++        "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
++    char url[192], path[160], req[360], type[96], ctl[160];
++    uint32_t dip = 0;
++    int dport = 0, n;
++    const char *p;
++    url[0] = 0;
++#ifdef NESNET_HOST
++    if (getenv("NESNET_UPNP_URL")) snprintf(url, sizeof url, "%s", getenv("NESNET_UPNP_URL"));
++#endif
++    if (!url[0]) {
++        n = upnp_udp_ask(0xEFFFFFFAu, 1900, search, (int)sizeof search - 1, g_ubuf, UPNP_BUF - 1, 2000);
++        if (n <= 0) { logf_("upnp: SSDP sin respuesta en 2 s (el router no tiene UPnP o lo bloquea)"); return 0; }
++        g_ubuf[n] = 0;
++        p = g_ubuf;
++        while (p && !ci_prefix(p, "location:")) { p = strchr(p, '\n'); p = p ? p + 1 : NULL; }
++        if (!p || sscanf(p + 9, " %191s", url) != 1) { logf_("upnp: la respuesta SSDP no trae LOCATION"); return 0; }
++    }
++    if (!x_url(url, &dip, &dport, path, sizeof path)) { logf_("upnp: URL de descripcion no valida: %s", url); return 0; }
++    snprintf(req, sizeof req, "GET %s HTTP/1.0\r\nHost: %u.%u.%u.%u:%d\r\nConnection: close\r\n\r\n", path, IP4(dip), dport);
++    if (upnp_http(dip, dport, req, 3000) <= 0) { logf_("upnp: no pude leer la descripcion del router (%s)", url); return 0; }
++    for (p = g_ubuf; (p = x_tag(p, "serviceType", type, sizeof type)) != NULL;) {
++        if ((strstr(type, "WANIPConnection") || strstr(type, "WANPPPConnection")) && x_tag(p, "controlURL", ctl, sizeof ctl)) {
++            snprintf(g_ctl_svc, sizeof g_ctl_svc, "%s", type);
++            g_ctl_ip = dip; g_ctl_port = dport;
++            if (ctl[0] == '/') { snprintf(g_ctl_path, sizeof g_ctl_path, "%s", ctl); return 1; }
++            if (!strncmp(ctl, "http://", 7)) return x_url(ctl, &g_ctl_ip, &g_ctl_port, g_ctl_path, sizeof g_ctl_path);
++            snprintf(g_ctl_path, sizeof g_ctl_path, "/%s", ctl);
++            return 1;
++        }
++    }
++    logf_("upnp: el router no ofrece WANIPConnection/WANPPPConnection");
++    return 0;
++}
++
++/* Una llamada SOAP al router: estado HTTP (o -1); respuesta en g_ubuf; error UPnP en *err */
++static int upnp_soap(const char *action, const char *args, int *err)
++{
++    static char body[1024], req[1792];
++    char code[16], status[8];
++    snprintf(body, sizeof body,
++             "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
++             "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:%s xmlns:u=\"%s\">%s</u:%s>"
++             "</s:Body></s:Envelope>\r\n", action, g_ctl_svc, args, action);
++    snprintf(req, sizeof req,
++             "POST %s HTTP/1.0\r\nHost: %u.%u.%u.%u:%d\r\nContent-Type: text/xml; charset=\"utf-8\"\r\n"
++             "Content-Length: %d\r\nSOAPAction: \"%s#%s\"\r\nConnection: close\r\n\r\n%s",
++             g_ctl_path, IP4(g_ctl_ip), g_ctl_port, (int)strlen(body), g_ctl_svc, action, body);
++    *err = 0;
++    if (upnp_http(g_ctl_ip, g_ctl_port, req, 3000) <= 0 || sscanf(g_ubuf, "HTTP/%*s %7s", status) != 1) return -1;
++    if (x_tag(g_ubuf, "errorCode", code, sizeof code)) *err = atoi(code);
++    return atoi(status);
++}
++
++/* Abre el puerto TCP en el router hacia esta consola y lee la IP del router */
++static void upnp_open(int port, Upnp *u)
++{
++    char args[640], ip[20], value[40];
++    unsigned a, b, c, d;
++    int status, err = 0, lease = 7200;
++
++    memset(u, 0, sizeof *u);
++    u->local_ip = local_ip_get();
++    logf_("upnp: IP local de la consola = %u.%u.%u.%u", IP4(u->local_ip));
++    if (!upnp_discover()) return;
++    u->router = 1;
++    logf_("upnp: router en %u.%u.%u.%u:%d servicio=%s", IP4(g_ctl_ip), g_ctl_port, g_ctl_svc);
++    if (upnp_soap("GetExternalIPAddress", "", &err) == 200 && x_tag(g_ubuf, "NewExternalIPAddress", value, sizeof value) &&
++        sscanf(value, "%u.%u.%u.%u", &a, &b, &c, &d) == 4 && a < 256 && b < 256 && c < 256 && d < 256) {
++        u->public_ip = (a << 24) | (b << 16) | (c << 8) | d;
++        logf_("upnp: IP WAN del router = %u.%u.%u.%u%s", IP4(u->public_ip), ip_privada(u->public_ip) ? "  (PRIVADA: CGNAT o doble NAT)" : "");
++    } else {
++        logf_("upnp: el router no dio su IP WAN (error=%d)", err);
++    }
++    if (!u->local_ip) { logf_("upnp: no conozco la IP local, no abro el puerto"); return; }
++    snprintf(ip, sizeof ip, "%u.%u.%u.%u", IP4(u->local_ip));
++    for (;;) {
++        snprintf(args, sizeof args,
++                 "<NewRemoteHost></NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>TCP</NewProtocol>"
++                 "<NewInternalPort>%d</NewInternalPort><NewInternalClient>%s</NewInternalClient><NewEnabled>1</NewEnabled>"
++                 "<NewPortMappingDescription>PocketNet</NewPortMappingDescription><NewLeaseDuration>%d</NewLeaseDuration>",
++                 port, port, ip, lease);
++        status = upnp_soap("AddPortMapping", args, &err);
++        if (err == 725 && lease != 0) { lease = 0; continue; }      /* el router solo acepta reglas permanentes */
++        break;
++    }
++    u->http = status; u->error = err;
++    if (status == 200) {
++        u->opened = 1; g_upnp_added = 1; g_upnp_port = port;
++    } else if (err == 718) {
++        /* ya existia una regla: sirve si lleva a esta consola */
++        snprintf(args, sizeof args,
++                 "<NewRemoteHost></NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>TCP</NewProtocol>", port);
++        u->opened = upnp_soap("GetSpecificPortMappingEntry", args, &err) == 200 &&
++                    x_tag(g_ubuf, "NewInternalClient", value, sizeof value) && !strcmp(value, ip);
++    }
++    logf_("upnp: AddPortMapping TCP %d -> %s: http=%d error=%d abierto=%d", port, ip, status, u->error, u->opened);
++}
++
++/* Quita la regla que puso upnp_open (si puso alguna) */
++static void upnp_close(void)
++{
++    char args[256];
++    int err = 0;
++    if (!g_upnp_added) return;
++    g_upnp_added = 0;
++    snprintf(args, sizeof args,
++             "<NewRemoteHost></NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>TCP</NewProtocol>", g_upnp_port);
++    upnp_soap("DeletePortMapping", args, &err);
++    logf_("upnp: regla del puerto %d quitada del router (error=%d)", g_upnp_port, err);
++}
++
++/* v1.9.1: Codigo = IP publica del host como numero, en decimal de 10 digitos (con ceros a la izquierda).
++ * El puerto ya NO viaja en el codigo: los dos usan el de config.txt (7777 por defecto). */
++static void code_encode(uint32_t ip, int port, char *out)
++{
++    uint32_t v = ip;
++    int i;
++    (void)port;
++    for (i = 9; i >= 0; i--) { out[i] = (char)('0' + (int)(v % 10)); v /= 10; }
++    out[10] = 0;
++}
++
++static int code_decode(const char *code, uint32_t *ip, int *port)
++{
++    uint64_t v = 0;
++    int i, n = 0;
++    for (i = 0; code[i]; i++) {
++        if (code[i] < '0' || code[i] > '9') continue;     /* ignora espacios y guiones */
++        v = v * 10 + (uint64_t)(code[i] - '0');
++        n++;
++        if (n > 10) return 0;
++    }
++    if (n != 10 || v >= (1ULL << 32)) return 0;
++    *ip = (uint32_t)v;
++    *port = g_cfg.port;
++    return *port > 0 && *ip != 0;
++}
++
++/* "1234567890" -> "123 456 7890" (solo para mostrarlo en pantalla) */
++static void code_pretty(const char *code, char *out)
++{
++    int i, k = 0;
++    for (i = 0; code[i] && i < 10; i++) {
++        if (i == 3 || i == 6) out[k++] = ' ';
++        out[k++] = code[i];
++    }
++    out[k] = 0;
++}
++
++static int cmp_u32(const void* a, const void* b) { uint32_t x = *(const uint32_t*) a, y = *(const uint32_t*) b; return x < y ? -1 : x > y; }
++
++// ---------------------------------------------------------------------------------------------
++// Sesion
++
++enum { MENU_HOST, MENU_JOIN, MENU_BACK, MENU_N };
++
++static struct netplay_view view;
++static sys_ppu_thread_t thread;
++static int thread_on, is_host;
++static volatile int done, playing;
++static volatile uint32_t ticks;
++static volatile uint16_t local_keys;
++static int game_index;
++static char game_file[256], save_name[64], join_code[11] = "0000000000";
++
++static void say(const char* a, const char* b) {
++	snprintf(view.line1, sizeof(view.line1), "%s", a);
++	snprintf(view.line2, sizeof(view.line2), "%s", b);
++}
++
++static uint32_t crc32_of(const uint8_t* p, size_t n) {
++	uint32_t c = 0xFFFFFFFFu;
++	while (n--) {
++		c ^= *p++;
++		for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & -(c & 1));
++	}
++	return ~c;
++}
++
++static int rom_crc(const char* file, uint32_t* out) {
++	char path[512];
++	library_rom_path(file, path, sizeof(path));
++	FILE* f = fopen(path, "rb");
++	if (!f) return 0;
++	static uint8_t block[32768];
++	uint32_t c = 0;
++	size_t n;
++	while ((n = fread(block, 1, sizeof(block), f)) > 0) {
++		c = (c << 5 | c >> 27) ^ crc32_of(block, n);
++	}
++	fclose(f);
++	*out = c;
++	return 1;
++}
++
++// Segundos que la hora local de esta consola va por delante de UTC.
++static long zone_seconds(time_t now) {
++	struct tm g;
++	gmtime_r(&now, &g);
++	g.tm_isdst = 0;
++	return (long) (now - mktime(&g));
++}
++
++static int send_msg(int type, uint32_t frame, uint32_t v1, uint32_t v2) {
++	Msg m;
++	memset(&m, 0, sizeof(m));
++	m.type = type;
++	m.frame = frame;
++	m.v1 = v1;
++	m.v2 = v2;
++	return net_send(&m);
++}
++
++static int send_save(const uint8_t* data, size_t n) {
++	return send_msg(M_STATE, 0, (uint32_t) n, crc32_of(data, n)) && (!n || net_send_raw(data, n));
++}
++
++static uint8_t* recv_save(size_t* n) {
++	Msg m;
++	if (net_recv(&m, 20000) != 1 || m.type != M_STATE || m.v1 > SAVE_MAX) return NULL;
++	uint8_t* d = malloc(m.v1 ? m.v1 : 1);
++	if (!d || (m.v1 && !net_recv_raw(d, m.v1)) || crc32_of(d, m.v1) != m.v2) {
++		free(d);
++		return NULL;
++	}
++	*n = m.v1;
++	return d;
++}
++
++// Saludo, medida de latencia y cambio de partidas. Deja en save[0]/[1] las de host e invitado.
++static int handshake(uint32_t crc, uint8_t* save[2], size_t len[2], int* delay, uint32_t* wall) {
++	Msg m;
++	int me = is_host ? 0 : 1, other = !me;
++	save[me] = emu_net_read_save(game_file, save_name, &len[me]);
++	if (!save[me] || len[me] > SAVE_MAX) {
++		say("NO PUDE LEER TU PARTIDA", "");
++		return 0;
++	}
++	if (!is_host && !send_msg(M_HELLO, PN_PROTO, crc, 0)) goto cut;
++	if (net_recv(&m, 15000) != 1) goto cut;
++	if (m.type == M_REJECT) {
++		say(m.v1 == 2 ? "EL JUEGO NO ES EL MISMO" : "VERSION DISTINTA DE POCKETNET", "");
++		return 0;
++	}
++	if (m.type != M_HELLO) goto cut;
++	if (m.frame != PN_PROTO || m.v1 != crc) {
++		int why = m.frame != PN_PROTO ? 1 : 2;
++		send_msg(M_REJECT, 0, why, 0);
++		say(why == 2 ? "EL JUEGO NO ES EL MISMO" : "VERSION DISTINTA DE POCKETNET", "");
++		return 0;
++	}
++	if (is_host) {
++		uint32_t rtt[5];
++		if (!send_msg(M_HELLO, PN_PROTO, crc, 0)) goto cut;
++		for (int i = 0; i < 5; ++i) {
++			uint32_t t0 = now_ms();
++			if (!send_msg(M_PING, 0, i, 0) || net_recv(&m, 5000) != 1 || m.type != M_PONG) goto cut;
++			rtt[i] = now_ms() - t0;
++		}
++		qsort(rtt, 5, sizeof(rtt[0]), cmp_u32);
++		int d = (int) ((rtt[2] / 2 + 16) / 17) + 2;
++		*delay = d < 3 ? 3 : d > 20 ? 20 : d;
++		time_t now = time(0);
++		*wall = (uint32_t) (now + zone_seconds(now));
++		if (!send_msg(M_CFG, 0, *delay, *wall)) goto cut;
++		if (!send_save(save[0], len[0])) goto cut;
++		if (!(save[1] = recv_save(&len[1]))) goto cut;
++	} else {
++		for (;;) {
++			if (net_recv(&m, 8000) != 1) goto cut;
++			if (m.type == M_PING) {
++				if (!send_msg(M_PONG, 0, m.v1, 0)) goto cut;
++			} else if (m.type == M_CFG) {
++				break;
++			} else {
++				goto cut;
++			}
++		}
++		*delay = (int) m.v1;
++		*wall = m.v2;
++		if (*delay < 3 || *delay > 20) goto cut;
++		if (!(save[other] = recv_save(&len[other]))) goto cut;
++		if (!send_save(save[1], len[1])) goto cut;
++	}
++	logf_("saludo listo, retraso %d", *delay);
++	return 1;
++cut:
++	say("SE CORTO LA CONEXION", "");
++	return 0;
++}
++
++static void play(int delay) {
++	static uint16_t mine[RING], theirs[RING];
++	static uint32_t my_hash[RING], their_hash[RING], my_at[RING], their_at[RING];
++	memset(mine, 0, sizeof(mine));
++	memset(theirs, 0, sizeof(theirs));
++	memset(my_hash, 0, sizeof(my_hash));
++	memset(their_hash, 0, sizeof(their_hash));
++	memset(my_at, 0, sizeof(my_at));
++	memset(their_at, 0, sizeof(their_at));
++	// Los cuadros 0..delay van sin botones; remote_top es el ultimo cuadro recibido.
++	uint32_t frame = 0, remote_top = delay, hash = 0, hash_frame = 0, seen = ticks;
++	int me = is_host ? 0 : 1;
++	playing = 1;
++	while (!g_quit) {
++		if (seen == ticks) { // un cuadro por refresco de pantalla
++			sleep_ms(1);
++			continue;
++		}
++		seen = ticks;
++		uint32_t out = frame + delay + 1;
++		Msg s;
++		memset(&s, 0, sizeof(s));
++		s.type = M_INPUT;
++		s.frame = out;
++		s.input = mine[out % RING] = local_keys;
++		s.v1 = hash;
++		s.v2 = hash_frame;
++		if (!net_send(&s)) {
++			say("SE CORTO LA CONEXION", "");
++			return;
++		}
++		uint32_t t0 = now_ms();
++		while (remote_top < frame + 1 && !g_quit) {
++			Msg m;
++			int r = net_recv(&m, 100);
++			if (g_quit) break;
++			if (r < 0 || (r == 0 && now_ms() - t0 > 15000)) {
++				say("SE CORTO LA CONEXION", "");
++				return;
++			}
++			if (r == 0) continue;
++			if (m.type == M_QUIT) {
++				say("EL AMIGO SALIO DE LA PARTIDA", "");
++				return;
++			}
++			if (m.type != M_INPUT || m.frame != remote_top + 1) {
++				say("ERROR DE RED", "");
++				return;
++			}
++			remote_top = m.frame;
++			theirs[m.frame % RING] = m.input;
++			if (m.v2) { // compare now if ours exists, else when we get there
++				int k = m.v2 / 60 % RING;
++				their_at[k] = m.v2;
++				their_hash[k] = m.v1;
++				if (my_at[k] == m.v2 && my_hash[k] != m.v1) view.desync = 1;
++			}
++		}
++		if (g_quit) break;
++		unsigned keys[2], next[2];
++		keys[me] = mine[frame % RING];
++		keys[!me] = theirs[frame % RING];
++		next[me] = mine[(frame + 1) % RING];
++		next[!me] = theirs[(frame + 1) % RING];
++		if (!emu_net_frame(keys, next)) {
++			say("EL CABLE SE TRABO", "");
++			return;
++		}
++		++frame;
++		if (frame % 60 == 0) {
++			hash = emu_net_hash();
++			hash_frame = frame;
++			int k = frame / 60 % RING;
++			my_at[k] = frame;
++			my_hash[k] = hash;
++			if (their_at[k] == frame && their_hash[k] != hash) view.desync = 1;
++		}
++	}
++	send_msg(M_QUIT, 0, 0, 0);
++	say("SALISTE DE LA PARTIDA", "");
++}
++
++static int connect_peer(void) {
++	if (is_host) {
++		int listener = tcp_listen(g_cfg.port);
++		if (listener < 0) {
++			say("NO PUDE ABRIR LA SALA", "");
++			return 0;
++		}
++		say("CREANDO SALA...", "");
++		Upnp u;
++		upnp_open(g_cfg.port, &u);
++		uint32_t ip = 0;
++		if (!get_public_ip(&ip)) ip = u.public_ip;
++		if (!ip) ip = local_ip_get();
++		char code[16], pretty[20];
++		code_encode(ip, g_cfg.port, code);
++		code_pretty(code, pretty);
++		snprintf(view.line1, sizeof(view.line1), "CODIGO %s", pretty);
++		snprintf(view.line2, sizeof(view.line2), "%s", u.opened ? "ESPERANDO A TU AMIGO" : "ESPERANDO (ABRE EL PUERTO 7791)");
++		while (!g_quit) {
++			int r = fd_wait(listener, POLLIN, 500);
++			if (r < 0) break;
++			if (r > 0) {
++				g_net = accept(listener, NULL, NULL);
++				if (g_net >= 0) sock_nodelay(g_net);
++				break;
++			}
++		}
++		closesocket(listener);
++	} else {
++		uint32_t ip;
++		int port;
++		if (!code_decode(join_code, &ip, &port)) {
++			say("CODIGO INVALIDO", "");
++			return 0;
++		}
++		say("CONECTANDO...", "");
++		g_net = tcp_connect(ip, port, 10000);
++	}
++	if (g_net < 0) {
++		say("NO PUDE CONECTAR", "");
++		return 0;
++	}
++	g_rxlen = 0;
++	return 1;
++}
++
++static void session(void* arg) {
++	(void) arg;
++	uint8_t* save[2] = { NULL, NULL };
++	size_t len[2] = { 0, 0 };
++	uint32_t crc = 0, wall = 0;
++	int delay = 0, loaded = 0;
++	if (!rom_crc(game_file, &crc)) {
++		say("NO PUDE LEER EL JUEGO", "");
++	} else if (connect_peer()) {
++		say("PREPARANDO...", "");
++		if (handshake(crc, save, len, &delay, &wall)) {
++			time_t now = time(0);
++			long long epoch = ((long long) wall - zone_seconds(now)) * 1000LL;
++			loaded = 1;
++			if (emu_net_load(is_host ? 0 : 1, game_index, game_file, save_name, save[!(is_host ? 0 : 1)],
++			                 len[!(is_host ? 0 : 1)], epoch)) {
++				play(delay);
++			} else {
++				say("NO PUDE CARGAR EL JUEGO", "");
++			}
++		}
++	}
++	if (g_quit && !playing) say("CANCELADO", "");
++	playing = 0;
++	if (loaded) emu_net_unload();
++	free(save[0]);
++	free(save[1]);
++	if (g_net >= 0) {
++		closesocket(g_net);
++		g_net = -1;
++	}
++	if (is_host) upnp_close();
++	done = 1;
++	sysThreadExit(0);
++}
++
++static void start(int host) {
++	is_host = host;
++	g_quit = done = playing = 0;
++	view.desync = view.ask_quit = 0;
++	say("...", "");
++	view.screen = NET_WAIT;
++	thread_on = sysThreadCreate(&thread, session, NULL, 1200, 256 * 1024, THREAD_JOINABLE, "netplay") == 0;
++	if (!thread_on) {
++		say("NO PUDE INICIAR EL ONLINE", "");
++		view.screen = NET_END;
++	}
++}
++
++static void join_thread(void) {
++	if (!thread_on) return;
++	u64 code;
++	sysThreadJoin(thread, &code);
++	thread_on = 0;
++}
++
++static void code_file(const char* mode) {
++	FILE* f = fopen(DATA_DIR "/online_code.txt", mode);
++	if (!f) return;
++	if (*mode == 'r') {
++		char c[11] = "";
++		if (fread(c, 1, 10, f) == 10 && strspn(c, "0123456789") == 10) memcpy(join_code, c, 11);
++	} else {
++		fputs(join_code, f);
++	}
++	fclose(f);
++}
++
++void netplay_open(int game, const char* file, const char* save) {
++	game_index = game;
++	snprintf(game_file, sizeof(game_file), "%s", file);
++	snprintf(save_name, sizeof(save_name), "%s", save);
++	view.screen = NET_MENU;
++	view.sel = MENU_HOST;
++}
++
++const struct netplay_view* netplay_view(void) {
++	view.local = is_host ? 0 : 1;
++	view.code = join_code;
++	return &view;
++}
++
++void netplay_shutdown(void) {
++	g_quit = 1;
++	join_thread();
++	view.screen = NET_OFF;
++}
++
++void netplay_frame(unsigned pressed, unsigned gba_keys) {
++	if (view.screen == NET_OFF) return;
++	if (thread_on && done) {
++		join_thread();
++		view.screen = NET_END;
++		return;
++	}
++	if (playing) view.screen = NET_PLAY;
++	switch (view.screen) {
++	case NET_MENU:
++		if (pressed & BTN_UP) view.sel = (view.sel + MENU_N - 1) % MENU_N;
++		if (pressed & BTN_DOWN) view.sel = (view.sel + 1) % MENU_N;
++		if ((pressed & BTN_CIRCLE) || ((pressed & BTN_CROSS) && view.sel == MENU_BACK)) {
++			view.screen = NET_OFF;
++		} else if ((pressed & BTN_CROSS) && view.sel == MENU_HOST) {
++			start(1);
++		} else if (pressed & BTN_CROSS) {
++			code_file("r");
++			view.screen = NET_CODE;
++			view.cursor = 0;
++		}
++		break;
++	case NET_CODE:
++		if (pressed & BTN_LEFT) view.cursor = (view.cursor + 9) % 10;
++		if (pressed & BTN_RIGHT) view.cursor = (view.cursor + 1) % 10;
++		if (pressed & BTN_UP) join_code[view.cursor] = '0' + (join_code[view.cursor] - '0' + 1) % 10;
++		if (pressed & BTN_DOWN) join_code[view.cursor] = '0' + (join_code[view.cursor] - '0' + 9) % 10;
++		if (pressed & BTN_CIRCLE) view.screen = NET_MENU;
++		if (pressed & (BTN_CROSS | BTN_START)) {
++			code_file("w");
++			start(0);
++		}
++		break;
++	case NET_WAIT:
++		if (pressed & BTN_CIRCLE) g_quit = 1;
++		break;
++	case NET_PLAY:
++		if (view.ask_quit) {
++			gba_keys = 0;
++			if (pressed & BTN_CROSS) g_quit = 1;
++			if (pressed & (BTN_CIRCLE | BTN_L3 | BTN_R3)) view.ask_quit = 0;
++		} else if (pressed & (BTN_L3 | BTN_R3)) {
++			view.ask_quit = 1;
++		}
++		local_keys = (uint16_t) gba_keys;
++		++ticks;
++		break;
++	case NET_END:
++		if (pressed & (BTN_CROSS | BTN_CIRCLE)) view.screen = NET_OFF;
++		break;
++	case NET_OFF:
++		break;
++	}
++}
+diff --git a/source/ui.c b/source/ui.c
+index 9d003e3..1647f0a 100644
+--- a/source/ui.c
++++ b/source/ui.c
+@@ -1085,6 +1085,9 @@ void ui_draw_slot(const struct player* p, float x, float y, float w, float h, in
+ 	case PS_SAVE_DELETE:
+ 	case PS_SAVE_BUSY:
+ 		draw_saves(p, x, y, w, h, frame, multi);
++		if (!multi && p->index == 0 && p->state == PS_SAVES && lib_games[p->game].system == SYS_GBA) {
++			text_centered(x + w / 2, y + 2 * u, ts, "SELECT: ONLINE", COL_DIM);
++		}
+ 		break;
+ 	case PS_PHONE:
+ 		draw_phone(p, x, y, w, h);
+@@ -1118,6 +1121,51 @@ void ui_draw_slot(const struct player* p, float x, float y, float w, float h, in
+ 	}
+ }
+ 
++// ---------------------------------------------------------------------------------------------
++// PocketNet online
++
++void ui_draw_net(const struct netplay_view* v) {
++	float cx = gfx_w / 2.0f, row = 8 * tm + 6 * u, y = gfx_h * 0.28f;
++	if (v->screen == NET_PLAY) {
++		draw_game(&players[v->local], 0, 0, gfx_w, gfx_h, v->ask_quit, false);
++		if (v->desync) {
++			text_centered(cx, 4 * u, ts, "DESINCRONIZADO: SALGAN Y VUELVAN A ENTRAR", 0xff6060ff);
++		}
++		if (v->ask_quit) {
++			box(cx - 70 * u, y, 140 * u, 3 * row, COL_PANEL, player_colors[0]);
++			text_centered(cx, y + row / 2, tm, "SALIR DEL ONLINE?", COL_TEXT);
++			text_centered(cx, y + row * 1.8f, tm, "X: SI   O: NO", COL_DIM);
++		}
++		return;
++	}
++	text_centered(cx, y, tl, "POCKETNET V0.2 - ONLINE 1 VS 1", player_colors[0]);
++	y += 2 * row;
++	if (v->screen == NET_MENU) {
++		static const char* const items[] = { "CREAR SALA", "UNIRSE", "VOLVER" };
++		for (int i = 0; i < 3; ++i) {
++			char s[32];
++			snprintf(s, sizeof(s), v->sel == i ? "> %s <" : "%s", items[i]);
++			text_centered(cx, y + i * row, tm, s, v->sel == i ? COL_TEXT : COL_DIM);
++		}
++	} else if (v->screen == NET_CODE) {
++		text_centered(cx, y, tm, "CODIGO DE LA SALA", COL_TEXT);
++		float step = gfx_text_width("0", tl) * 1.6f, x = cx - step * 5;
++		for (int i = 0; i < 10; ++i) {
++			char s[2] = { v->code[i], 0 };
++			text(x + i * step, y + 2 * row, tl, s, i == v->cursor ? player_colors[0] : COL_DIM);
++			if (i == v->cursor) {
++				gfx_rect(x + i * step, y + 2 * row + 8 * tl + u, gfx_text_width("0", tl), u, player_colors[0]);
++			}
++		}
++		text_centered(cx, y + 4 * row, ts, "IZQ/DER MOVER  ARRIBA/ABAJO CAMBIAR", COL_DIM);
++		text_centered(cx, y + 5 * row, ts, "X CONECTAR  O VOLVER", COL_DIM);
++	} else {
++		text_centered(cx, y, tm, v->line1, COL_TEXT);
++		text_centered(cx, y + row, tm, v->line2, COL_DIM);
++		text_centered(cx, y + 3 * row, ts, v->screen == NET_WAIT ? "O CANCELAR" : "X VOLVER", COL_DIM);
++	}
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // Main menu and its pages: one screen for everyone, before the slots
+ 
