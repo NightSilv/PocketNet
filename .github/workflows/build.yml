@@ -1,0 +1,57 @@
+# PocketNet v0.1: ps3gba de Khoxle (MPL-2.0) sin cambios de codigo,
+# solo con nombre e identificador propios para no pisar el ps3gba instalado.
+# Fuente: https://github.com/Khoxle21/ps3gba
+name: PocketNet
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  BASE: b74ff2af10735d99917870577eeb076e14051628
+
+jobs:
+  pkg:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bajar ps3gba (version fija)
+        run: |
+          set -e
+          git clone https://github.com/Khoxle21/ps3gba src
+          cd src
+          git checkout "$BASE"
+          git submodule update --init third_party/mgba
+
+      - name: Poner nombre PocketNet
+        run: |
+          set -e
+          cd src
+          sed -i 's/^TITLE\([[:space:]]*\):=.*/TITLE\1:=\tPocketNet/' Makefile
+          sed -i 's/^APPID\([[:space:]]*\):=.*/APPID\1:=\tPCKT00001/' Makefile
+          grep -E '^TITLE[[:space:]]*:=[[:space:]]*PocketNet$' Makefile
+          grep -E '^APPID[[:space:]]*:=[[:space:]]*PCKT00001$' Makefile
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Armar herramientas de PS3 (la primera vez tarda)
+        uses: docker/build-push-action@v6
+        with:
+          context: src/docker
+          tags: ps3gba-toolchain
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Compilar
+        run: |
+          set -e
+          cd src
+          ./build.sh pkg
+          mkdir -p ../salida
+          cp ps3gba.pkg ../salida/PocketNet.pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PocketNet
+          path: salida/PocketNet.pkg
+          if-no-files-found: error
